@@ -187,7 +187,14 @@
           <button id="visualize" class="secondary" type="button" disabled>Visualize search</button>
         </div>
         <p class="hint" id="info"></p>
-        <p class="hint" id="initialLpaResult" hidden></p>
+        <section id="repairBox" class="inset" aria-labelledby="repair-title">
+          <h3 id="repair-title">LPA* Incremental Repair</h3>
+          <p class="hint" id="initialLpaResult" hidden></p>
+          <p id="repairResult" class="hint" role="status">No compatible previous search state. Initialize LPA* before changing a closure.</p>
+          <button id="initLpa" class="secondary" type="button" disabled>Initialize LPA*</button>
+          <div id="repairMetrics" class="table-wrap" hidden></div>
+          <p id="repairComparison" class="hint" role="status" hidden></p>
+        </section>
         <section class="inset" aria-labelledby="comparison-title">
           <h3 id="comparison-title">Comparison results</h3>
           <p id="comparisonContext" class="hint"></p>
@@ -208,11 +215,6 @@
               <ul id="comparisonDeltaList"></ul>
             </details>
           </div>
-        </section>
-        <section id="repairBox" class="inset" aria-labelledby="repair-title" hidden>
-          <h3 id="repair-title">LPA* incremental repair</h3>
-          <p id="repairResult" class="hint"></p>
-          <p id="repairComparison" class="repair-comparison" hidden></p>
         </section>
         <details class="method" id="benchmarkMethod" hidden>
           <summary>About measurements</summary>

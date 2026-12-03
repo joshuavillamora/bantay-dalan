@@ -508,6 +508,11 @@ test('a sampled closure line blocks real edges, and LPA* repairs through multipl
   const { s, t } = endpoints, mode = 'fast', n = graph.lat.length;
   const original = finish(ALGORITHMS.lpa.run(graph, s, t, mode, []));
   assert.ok(lpaReady());
+  assert.ok(lpaReady(graph, s, t, mode));
+  assert.equal(lpaReady({ ...graph }, s, t, mode), false);
+  assert.equal(lpaReady(graph, t, t, mode), false);
+  assert.equal(lpaReady(graph, s, s, mode), false);
+  assert.equal(lpaReady(graph, s, t, 'short'), false);
   const originalState = lpaInfo();
   finish(lpaFresh(graph, t, s, 'short'));
   assert.deepEqual(lpaInfo(), originalState, 'fresh comparison must preserve the interactive LPA* search');
@@ -526,7 +531,10 @@ test('a sampled closure line blocks real edges, and LPA* repairs through multipl
   const offRoute = { keys: new Set([outside * n + graph.adj[outside][0][0]]) };
   for (const closures of [[offRoute], [line], [line, isolateStart], [isolateStart], []]) {
     const filtered = removeClosedRoads(graph, closures);
-    const repaired = finish(lpaRepair(closures));
+    const update = lpaRepair(closures);
+    assert.equal(lpaReady(graph, s, t, mode), false);
+    const repaired = finish(update);
+    assert.ok(lpaReady(graph, s, t, mode));
     const baseline = verifySearches(filtered, s, t, mode);
     assertOptimal(filtered, s, t, mode, repaired, baseline);
     if (closures.includes(isolateStart)) assert.equal(repaired, null);

@@ -92,5 +92,4 @@ export function initRoutingRegion() {
   const cancelSwitch = () => { if (regions.active) cancelRegionLoad(); };
   on('route:changed', () => { cancelSwitch(); hideOffer(); });
   on('settings:changed', cancelSwitch);
-  on('workspace:changed', cancelSwitch);
 }

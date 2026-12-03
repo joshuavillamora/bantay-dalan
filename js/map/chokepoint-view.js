@@ -33,15 +33,20 @@ export function showChokepoints(list) {
     lines.push(line);
     markers.push(marker);
   });
-  setLegend('chokepoints', !!lines.length);
+  setLegend('chokepoints', map.hasLayer(group) && !!lines.length);
   updateRanks();
 }
-export function focusChokepoint(i) {
+export function focusChokepoint(i, fit = true) {
   lines.forEach((line, k) => line.setStyle({ weight: k === i ? 9 : 5, opacity: k === i ? 1 : .55 }));
   if (lines[i]) {
-    lines[i].bringToFront();
-    fitTrip(lines[i].getLatLngs(), 17);
+    if (map.hasLayer(group)) lines[i].bringToFront();
+    if (fit) fitTrip(lines[i].getLatLngs(), 17);
   }
+}
+export function setChokepointsVisible(visible) {
+  if (visible) group.addTo(map); else group.remove();
+  setLegend('chokepoints', visible && !!lines.length);
+  if (visible) updateRanks();
 }
 export function clearChokepoints() {
   group.clearLayers(); lines = []; markers = []; setLegend('chokepoints', false);

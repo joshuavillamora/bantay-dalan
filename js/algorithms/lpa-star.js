@@ -8,7 +8,8 @@ import { edgeCost, heuristic } from './common.js';
 
 let saved = null;
 export const lpaReset = () => { saved = null; };
-export const lpaReady = () => !!saved && saved.ready;
+export const lpaReady = (graph, s, t, mode) => !!saved?.ready &&
+  (graph === undefined || (saved.g === graph && saved.s === s && saved.t === t && saved.mode === mode));
 export const lpaInfo = () => saved && { g: saved.g, s: saved.s, mode: saved.mode };
 
 // Copy consistent, finite labels from the actual saved search before repair.
@@ -102,6 +103,7 @@ function startSearch(g, s, t, mode, closures) {
 /* closures changed: update only the affected nodes, return a generator that repairs the route */
 export function lpaRepair(closures) {
   const st = saved, n = st.n, now = blockedEdges(st.g, closures), touched = new Set();
+  st.ready = false;
   // Only the destination of a changed directed edge needs an immediate rhs update.
   for (const k of st.blocked) if (!now.has(k)) touched.add(k % n);   // road reopened
   for (const k of now) if (!st.blocked.has(k)) touched.add(k % n);   // road newly closed

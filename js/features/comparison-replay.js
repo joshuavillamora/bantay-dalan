@@ -11,7 +11,8 @@ export function initComparisonReplay() {
   const wide = matchMedia('(min-width: 1160px) and (min-height: 650px)');
   const localize = new Intl.NumberFormat();
   let data, view, frame = 0, cursor = 0, longest = 0, playing = false, previous = 0, backlogged = false;
-  const visible = new Set();
+  let active = false, opened = false;
+  const visible = new Set(Object.keys(ALGORITHMS));
   const tracks = {};
   for (const [key, algorithm] of Object.entries({ ...ALGORITHMS, repair: REPAIR_SEARCH_STYLE })) {
     if (key !== 'repair') focus.add(new Option(algorithm.name, key));
@@ -108,7 +109,7 @@ export function initComparisonReplay() {
     frame = 0;
     if (pending || playing) schedule();
   }
-  function hide() {
+  function suspend() {
     playback(false);
     cancelAnimationFrame(frame); frame = 0;
     backlogged = false;
@@ -117,13 +118,17 @@ export function initComparisonReplay() {
     launch.textContent = 'Replay compared searches';
     launch.setAttribute('aria-expanded', 'false');
   }
-  function layout() {
+  function hide() {
+    opened = false;
+    suspend();
+  }
+  function layout(fit = false) {
     if (!data || controls.hidden) return;
     $('compareReplayStatus').textContent = 'Preparing maps…';
     view?.destroy();
     setTimelineLimit();
     focus.hidden = layouts.value !== 'focus';
-    view = showComparisonView(data, layouts.value, schedule);
+    view = showComparisonView(data, layouts.value, schedule, fit);
     appearance();
     seek();
   }
@@ -136,15 +141,18 @@ export function initComparisonReplay() {
     chooseAvailableLayout();
     if (previousLayout !== layouts.value) layout();
   });
-  launch.onclick = () => {
-    if (view) { hide(); return; }
-    if (!data) return;
-    if (layouts.value === 'split' && !wide.matches) layouts.value = 'overlay';
+  function open(fit = false) {
+    if (!active || !data) return;
     chooseAvailableLayout();
     launch.setAttribute('aria-expanded', 'true');
     launch.textContent = 'Close search replay';
     controls.hidden = false;
-    layout();
+    layout(fit);
+  }
+  launch.onclick = () => {
+    if (view) { hide(); return; }
+    opened = true;
+    open(true);
   };
   $('compareExit').onclick = () => { hide(); launch.focus(); };
   const setVisibility = enabled => {
@@ -157,7 +165,7 @@ export function initComparisonReplay() {
   showAll.onclick = () => setVisibility(true);
   hideAll.onclick = () => setVisibility(false);
   opacity.oninput = routes.onchange = appearance;
-  layouts.onchange = layout;
+  layouts.onchange = () => layout(true);
   focus.onchange = seek;
   $('compareSync').onchange = () => { playback(false); seek(); };
   timeline.oninput = () => { playback(false); cursor = +timeline.value; seek(); };
@@ -172,18 +180,19 @@ export function initComparisonReplay() {
 
   return {
     hide,
+    setActive(visibleWorkspace) {
+      active = visibleWorkspace;
+      if (!active) suspend();
+      else if (opened && !view) open();
+    },
     set(next, repair) {
-      hide();
+      suspend();
       data = next;
       if (data) attachRepair(repair);
       launch.hidden = !next;
       cursor = 0;
       setTimelineLimit();
-      visible.clear();
-      for (const [key, { check }] of Object.entries(tracks)) {
-        if (key !== 'repair') visible.add(key);
-        check.checked = key !== 'repair';
-      }
+      if (opened) open();
     },
     setRepair(repair) {
       if (!data) return;

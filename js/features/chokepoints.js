@@ -1,5 +1,5 @@
 /* Run the sampled impact analysis and tie results to the closure snapshot it used. */
-import { showChokepoints, focusChokepoint, clearChokepoints } from '../map/chokepoint-view.js';
+import { showChokepoints, focusChokepoint, clearChokepoints, setChokepointsVisible } from '../map/chokepoint-view.js';
 import { $, setMessage } from '../utils/dom.js';
 import { esc, fmtClosureCount } from '../utils/format.js';
 import { PLACES, CHOKEPOINTS } from '../config.js';
@@ -8,8 +8,10 @@ import { findChokepoints } from '../analysis/chokepoints.js';
 import { getClosures, getRoutingGraph, addLinkClosure } from './closures.js';
 import { on } from '../events.js';
 import { regionLabel } from '../ui/region-labels.js';
+import { scheduleAfterRoute } from '../state.js';
 
-let base, results = [], controller, shown = false, cached;
+let base, results = [], controller, cached, initialized, cancelRefresh, selected;
+let shown = true, active = false;
 const status = (text, announcedOnly = false) => {
   $('chokeHint').classList.toggle('sr', announcedOnly);
   $('chokeHint').textContent = text;
@@ -23,7 +25,7 @@ function render() {
     const name = c.name;
     const detour = c.rerouted ? `+${mins(c.avgExtra)} min average delay on detours` : '';
     return `<li><span class="rank" aria-hidden="true">${i + 1}</span>
-      <button type="button" class="choke-preview" data-preview="${i}" aria-pressed="false">
+      <button type="button" class="choke-preview" data-preview="${i}" aria-pressed="${c.key === selected}">
         <strong>${esc(name)}</strong>
         <small>Affected trips · ${c.used}/${c.total} · Unreachable trips · ${c.cut}</small>
         ${detour ? `<small>${detour}</small>` : ''}
@@ -36,18 +38,17 @@ function render() {
 }
 
 async function analyze() {
+  cancelRefresh?.();
+  cancelRefresh = undefined;
   if (controller || !base) return;
   const closures = getClosures();
-  if (cached?.closures === closures) {
-    display(cached);
-    return;
-  }
+  if (cached?.closures === closures) return;
+  initialized = true;
+  const network = base;
   const job = controller = new AbortController();
   const { signal } = job;
   $('chokeBtn').disabled = true;
   $('chokeCancel').hidden = false;
-  results = []; shown = false; render(); clearChokepoints();
-  $('analysisMetrics').hidden = true;
   status('Preparing sampled trips…');
   try {
     const graph = getRoutingGraph();
@@ -59,7 +60,7 @@ async function analyze() {
       candidates: CHOKEPOINTS.candidates, topK: CHOKEPOINTS.topK, penalty: CHOKEPOINTS.disconnectPenaltySec, signal,
       onProgress: (what, done, total) => { if (!signal.aborted && getClosures() === closures) status(`${what}… ${done}/${total}`); }
     });
-    if (signal.aborted) return;
+    if (signal.aborted || network !== base || getClosures() !== closures) return;
     display(cached = { closures, chokepoints, trips, examined });
   } catch {
     if (!signal.aborted) status('Could not analyze the road network. Try finding critical roads again.');
@@ -75,59 +76,55 @@ async function analyze() {
 }
 
 function display({ closures, chokepoints, trips, examined }) {
-  results = chokepoints; shown = !!results.length; render();
+  results = chokepoints;
+  const index = results.findIndex(result => result.key === selected);
+  if (index < 0) selected = undefined;
+  render();
   $('linksTested').textContent = examined;
   $('sampledTrips').textContent = trips;
   $('analysisClosures').textContent = closures.length;
   $('analysisMetrics').hidden = false;
-  if (shown && !$('analyzePanel').hidden && !$('panel').hidden) showChokepoints(results);
+  showChokepoints(results);
+  setChokepointsVisible(active && shown);
+  if (index >= 0) focusChokepoint(index, false);
   const scope = `${examined} links tested · ${trips} routed trips · ${fmtClosureCount(closures.length)}.`;
   status(results.length ? scope : `${scope} No tested closure increased the score.`, !!results.length);
 }
 
+function refresh() {
+  cancelRefresh?.();
+  controller?.abort();
+  controller = cached = undefined;
+  results = []; render(); clearChokepoints();
+  $('chokeCancel').hidden = true;
+  $('chokeBtn').disabled = !base;
+  $('analysisMetrics').hidden = true;
+  status(initialized ? 'Updating critical roads…' : '');
+  if (initialized) cancelRefresh = scheduleAfterRoute(analyze, 175);
+}
+
 export function initChokepoints() {
   on('graph:ready', g => {
-    controller?.abort();
-    controller = cached = undefined;
+    if (base === g) return;
     base = g;
-    results = []; shown = false; render(); clearChokepoints();
-    $('chokeCancel').hidden = true;
-    $('chokeBtn').disabled = false;
+    selected = undefined;
     $('analysisScope').textContent = g.region?.demand
       ? `Rank tested links for ${regionLabel(g.region)} using ${g.region.demand.length} sampled road points.`
       : 'Rank tested road links by their impact on sampled trips between Iloilo landmarks.';
-    $('analysisMetrics').hidden = true;
-    $('chokeBtn').textContent = 'Find critical roads';
-    status('');
+    refresh();
   });
   on('workspace:changed', mode => {
-    if (mode === 'analyze' && shown) {
-      $('chokeList').querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
-      showChokepoints(results);
-    }
-    else clearChokepoints();
+    active = mode === 'analyze';
+    setChokepointsVisible(active && shown);
   });
-  on('closures:changed', () => {
-    const hadAnalysis = !!cached || !!controller;
-    cached = undefined;
-    if (!hadAnalysis) return;
-    controller?.abort();
-    results = []; shown = false; render(); clearChokepoints();
-    $('analysisMetrics').hidden = true;
-    $('chokeBtn').textContent = 'Recalculate analysis';
-    status('Analysis outdated · closures changed');
-  });
+  on('closures:changed', refresh);
 
-  $('chokeBtn').onclick = () => {
-    $('chokeBtn').textContent = 'Find critical roads';
-    analyze();
-  };
+  $('chokeBtn').onclick = analyze;
   $('chokeCancel').onclick = () => { controller?.abort(); status('Analysis cancelled.'); };
   $('chokeClear').onclick = () => {
     shown = !shown;
-    if (shown) showChokepoints(results); else clearChokepoints();
+    setChokepointsVisible(active && shown);
     $('chokeClear').textContent = shown ? 'Hide highlights' : 'Show highlights';
-    $('chokeList').querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
   };
   $('chokeList').onclick = e => {
     const close = e.target.closest('[data-close]');
@@ -141,9 +138,14 @@ export function initChokepoints() {
     }
     const preview = e.target.closest('[data-preview]');
     if (preview) {
-      if (!shown) { shown = true; showChokepoints(results); $('chokeClear').textContent = 'Hide highlights'; }
+      if (!shown) {
+        shown = true;
+        setChokepointsVisible(active);
+        $('chokeClear').textContent = 'Hide highlights';
+      }
       $('chokeList').querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
       preview.setAttribute('aria-pressed', 'true');
+      selected = results[+preview.dataset.preview].key;
       focusChokepoint(+preview.dataset.preview);
     }
   };
