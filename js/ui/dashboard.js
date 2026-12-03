@@ -7,6 +7,7 @@ export function refreshControls() {
   $('playback').classList.toggle('search-running', !!state.run?.visual);
   $('go').disabled = !state.graphReady;
   $('visualize').disabled = !state.graphReady;
+  $('initLpa').disabled = !state.graphReady || !!state.run;
   $('pause').disabled = !state.run?.visual;
   $('skip').disabled = !state.run?.visual;
   $('step').disabled = !state.run?.visual || state.run.preparing || !state.paused;

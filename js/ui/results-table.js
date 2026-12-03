@@ -9,10 +9,9 @@ const searchTotals = ({ count, uniqueNodes }) => `${count.toLocaleString()} sear
 export const costsAgree = (actual, reference) => Math.abs(actual - reference) <= Math.max(1e-6, Math.abs(reference) * 1e-8);
 
 const names = Object.fromEntries(Object.entries(ALGORITHMS).map(([key, algo]) => [key, algo.name]));
-let benchmark, repair;
+let repair;
 
 export function renderResults(rows = [], context) {
-  benchmark = context && { rows, context };
   $('comparisonContext').textContent = context
     ? `${costName(context.mode)} · ${context.closures.length} ${context.closures.length === 1 ? 'closure' : 'closures'}` : '';
   const allReachable = rows.length > 0 && rows.every(row => row.path);
@@ -53,7 +52,8 @@ export function renderResults(rows = [], context) {
     item.append(swatch, `${names[row.key]} · ${delta}`);
     return item;
   })));
-  updateRepairComparison();
+  const matched = matchingRepair(context);
+  if (matched) renderRepairReference(matched, rows.find(row => row.key === 'lpa'), baseline);
 }
 
 function sameTotal(actual, reference) {
@@ -87,31 +87,64 @@ export function renderInitialLpa(run) {
   result.textContent = run ? `LPA* initial search · ${searchTotals(run)}` : '';
 }
 
-export function renderRepair(run) {
+export function renderLpaPhase(phase = 'unavailable') {
+  if (repair) return;
+  $('initLpa').hidden = phase !== 'unavailable';
+  $('repairResult').textContent = {
+    unavailable: 'No compatible previous search state. Initialize LPA* before changing a closure.',
+    initializing: 'Initializing LPA* for this trip…',
+    ready: 'LPA* is ready. Apply or reopen a closure to measure a repair.',
+    repairing: 'Repairing from the previous LPA* search…'
+  }[phase];
+}
+
+export function renderRepair(run, phase) {
   repair = run;
-  $('repairBox').hidden = !run;
-  $('repairResult').textContent = run
-    ? `${searchTotals(run)} · ${fmtMs(run.ms)} compute · ${run.path ? 'Route available' : 'Unreachable'} · ${fmtClosureCount(run.context.closures.length)}. Reused search state for the same trip.`
-    : '';
-  updateRepairComparison();
+  const metrics = $('repairMetrics'), detail = $('repairComparison');
+  metrics.hidden = true;
+  metrics.replaceChildren();
+  detail.hidden = !run;
+  detail.textContent = run ? 'Measuring fresh LPA* and Dijkstra on the updated network…' : '';
+  if (!run) { renderLpaPhase(phase); return; }
+  $('initLpa').hidden = true;
+  $('repairResult').textContent = `${costName(run.context.mode)} · ${fmtClosureCount(run.context.closures.length)}. Reused search state for the same trip.`;
 }
 
 export const matchingRepair = context => sameSearchContext(repair?.context, context) ? repair : undefined;
 
-function updateRepairComparison() {
+export function renderRepairReference(run, fresh, baseline) {
+  const metrics = $('repairMetrics');
+  if (run !== repair || !metrics.hidden) return;
   const detail = $('repairComparison');
-  detail.hidden = true;
-  if (!matchingRepair(benchmark?.context)) return;
-  const fresh = benchmark.rows.find(row => row.key === 'lpa');
-  const baseline = benchmark.rows.find(row => row.baseline);
-  const metric = repair.context.mode === 'fast' ? 'time' : 'dist';
-  const verified = !!repair.path === !!baseline.path && (!repair.path || costsAgree(repair[metric], baseline[metric]));
-  const difference = fresh.count ? (fresh.count - repair.count) / fresh.count * 100 : null;
-  const change = repair.count === fresh.count ? 'Same event count in repair'
-    : difference === null ? 'Percentage unavailable for a zero-event full recalculation'
-    : `${Math.abs(difference).toFixed(1)}% ${difference > 0 ? 'fewer' : 'more'} events in repair`;
-  const verdict = verified && fresh.matches ? (baseline.path ? 'Both costs match Dijkstra' : 'All agree the trip is unreachable')
-    : 'A result differs from Dijkstra';
-  detail.textContent = `Full recalculation · ${searchTotals(fresh)}. ${change}. ${verdict}.`;
-  detail.hidden = false;
+  if (!fresh || !baseline) {
+    detail.textContent = 'Could not measure the fresh reference. Run comparison to complete this result.';
+    return;
+  }
+  const shortest = run.context.mode === 'short';
+  const metric = shortest ? 'dist' : 'time';
+  const cost = row => row.path ? `${row[metric].toFixed(3)} ${shortest ? 'm' : 's'}` : 'Unreachable';
+  const matches = (a, b) => !!a.path === !!b.path && (!a.path || costsAgree(a[metric], b[metric]));
+  const verdict = matches(fresh, baseline) && matches(run, baseline)
+    ? (baseline.path ? 'Both optimal costs match Dijkstra.' : 'Both agree with Dijkstra that the trip is unreachable.')
+    : 'A result differs from the Dijkstra baseline.';
+  const metricsRows = [
+    ['Search events', fresh.count.toLocaleString(), run.count.toLocaleString()],
+    ['Unique nodes explored', fresh.uniqueNodes.toLocaleString(), run.uniqueNodes.toLocaleString()],
+    ['Compute time', fmtMs(fresh.ms), fmtMs(run.ms)],
+    ['Optimized route cost', cost(fresh), cost(run)]
+  ];
+  metrics.innerHTML = `<table aria-labelledby="repair-title">
+    <thead><tr><th scope="col">Metric</th><th scope="col" class="num">Fresh LPA*</th><th scope="col" class="num">Incremental repair</th></tr></thead>
+    <tbody>${metricsRows.map(([label, reference, actual]) => `<tr><th scope="row">${label}</th>
+      <td class="num">${esc(reference)}</td><td class="num">${esc(actual)}</td></tr>`).join('')}</tbody>
+    </table>`;
+  detail.textContent = `Repair · ${repairDelta(fresh.count, run.count, 'search events', 'fewer')} · ${repairDelta(fresh.ms, run.ms, 'compute time', 'less')}. ${verdict}`;
+  metrics.hidden = false;
+}
+
+function repairDelta(fresh, actual, label, reduction) {
+  if (fresh === actual) return `same ${label}`;
+  if (!fresh) return `${label} increased (zero fresh baseline)`;
+  const change = (actual - fresh) / fresh * 100;
+  return `${Math.abs(change).toFixed(1)}% ${change < 0 ? reduction : 'more'} ${label}`;
 }

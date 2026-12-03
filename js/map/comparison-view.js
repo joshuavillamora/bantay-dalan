@@ -136,7 +136,7 @@ function traceSurface(view, graph, schedule, maxCanvases, pixelBudget) {
   };
 }
 
-export function showComparisonView({ graph, rows, start, end, closures }, mode, schedule) {
+export function showComparisonView({ graph, rows, start, end, closures }, mode, schedule, fit) {
   const split = mode === 'split', main = map.getContainer();
   let views = [], surfaces = [], locked = false, observer, cleanup;
   main.classList.add('comparison-active');
@@ -177,7 +177,7 @@ export function showComparisonView({ graph, rows, start, end, closures }, mode, 
       return { view, base, tile };
     });
     const pinBounds = L.latLngBounds([start, end]);
-    if (!views[0].view.getBounds().pad(-.06).contains(pinBounds)) {
+    if (fit && !views[0].view.getBounds().pad(-.06).contains(pinBounds)) {
       views[0].view.fitBounds(pinBounds, { padding: [28, 30], maxZoom: 16, animate: false });
     }
     const maps = [map, ...views.map(({ view }) => view)];

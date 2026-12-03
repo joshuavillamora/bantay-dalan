@@ -10,14 +10,14 @@ import { fitTrip } from '../map/map.js';
 import { exploreLayer } from '../map/explore-layer.js';
 import { showHead, moveHead, hideHead, clearRoute, animateRoute, showPreviousRoute } from '../map/route-view.js';
 import { refreshControls, setStatus, setCounts, showPlayback, renderRoute, renderImpact, samePath } from '../ui/dashboard.js';
-import { renderInitialLpa, renderRepair } from '../ui/results-table.js';
+import { renderInitialLpa, renderLpaPhase, renderRepair } from '../ui/results-table.js';
 import { getClosures, getRoutingGraph } from './closures.js';
 import { selectedAlgorithm } from './algorithm-panel.js';
 import { connectionMessage, noRouteMessage } from './route-status.js';
 import { cancelRegionLoad, currentTripGraph, prepareTripRegion } from './routing-region.js';
 import { createSearchTrace } from './search-trace.js';
 
-let base, searchView;
+let base, searchView, routeAlgorithm, initializedLpa, routeTimer;
 const stepsPerFrame = () => Math.pow(10, (+$('spd').value - 25) / 25);
 function showRunStatus(run) {
   // The generator computes while yielding steps to the map. There is no
@@ -29,6 +29,10 @@ function showRunStatus(run) {
 }
 
 function cancelRun() {
+  if (state.run?.key === 'lpa') {
+    // A partially processed queue is not a completed search for the prior conditions.
+    lpaReset(); renderInitialLpa(); renderLpaPhase();
+  }
   state.runId++;
   cancelAnimationFrame(state.raf);
   state.run = null; state.paused = false;
@@ -44,6 +48,7 @@ function clearSearch() {
 }
 
 function invalidate(note) {
+  clearTimeout(routeTimer);
   const outdated = state.run && note;
   cancelRun(); clearSearch(); clearRoute(); showPreviousRoute(null);
   state.route = state.original = null;
@@ -54,13 +59,19 @@ function invalidate(note) {
   if (base) setStatus(outdated ? 'Outdated route calculation discarded' : note ? 'Route needs an update' : 'Ready to route');
 }
 
-function startRun({ visual = false, changed = false, repair = false, animate = visual } = {}) {
+function startRun({ visual = false, changed = false, fit = true, key: requestedKey = selectedAlgorithm() } = {}) {
   if (!base) return;
-  const prior = changed ? null : state.route || state.run?.prior;
-  const previousRepairRoute = repair ? state.route?.points : null;
+  const { s, t } = snapRouteEndpoints(base, state.start, state.end), mode = state.mode;
+  const repair = changed && lpaReady(base, s, t, mode);
+  const previous = state.route || state.run?.prior;
+  const prior = changed ? null : previous;
+  const previousRepairRoute = repair ? (previous || state.original)?.points : null;
+  const animate = repair ? fit && !!searchView && !searchView.viewFailed : visual;
+  visual ||= repair;
+  const key = repair || (changed && state.run?.key === 'lpa') ? 'lpa' : requestedKey;
   cancelRun(); setMessage(); clearRoute();
-  clearSearch(); renderRepair(null);
-  if (!repair) { lpaReset(); renderInitialLpa(); }
+  clearSearch();
+  if (changed) renderRepair(null, repair ? 'repairing' : 'unavailable');
   state.route = null;
 
   const closures = getClosures();
@@ -68,7 +79,6 @@ function startRun({ visual = false, changed = false, repair = false, animate = v
   catch (error) { console.error('Original route visualization failed', error); }
   renderRoute(null, 'Calculating the current route…');
   renderImpact(null, state.original, closures, changed);
-  const { s, t } = snapRouteEndpoints(base, state.start, state.end);
   $('from').setAttribute('aria-invalid', String(s < 0));
   $('to').setAttribute('aria-invalid', String(t < 0));
   if (s < 0 || t < 0) {
@@ -79,10 +89,14 @@ function startRun({ visual = false, changed = false, repair = false, animate = v
     return;
   }
 
-  const key = selectedAlgorithm(), algo = ALGORITHMS[key], mode = state.mode;
+  const algo = ALGORITHMS[key];
   const run = { id: state.runId, key, name: algo.name, s, t, mode, closures, changed, repair, visual, animate, prior, previousRepairRoute,
-    usesClosureKeys: algo.handlesClosures, count: 0, backward: 0, acc: 0, ms: 0 };
-  if (key === 'lpa') run.trace = createSearchTrace();
+    usesClosureKeys: algo.handlesClosures, fit, count: 0, backward: 0, acc: 0, ms: 0 };
+  if (key === 'lpa') {
+    run.trace = createSearchTrace();
+    initializedLpa = true;
+    if (!repair) { lpaReset(); renderInitialLpa(); renderLpaPhase('initializing'); }
+  }
   if (repair) {
     run.priorLabels = lpaSettledLabels();
     run.processed = new Uint8Array(base.lat.length);
@@ -96,7 +110,7 @@ function startRun({ visual = false, changed = false, repair = false, animate = v
     else run.it = algo.run(run.graph, s, t, mode);
     run.ms = performance.now() - begin;
   } catch (error) {
-    failedRun(error);
+    failedRun(error, run);
     return;
   }
   state.run = run;
@@ -105,7 +119,7 @@ function startRun({ visual = false, changed = false, repair = false, animate = v
     searchView = run;
     try {
       showHead(run.graph, s);
-      if (!changed) fitTrip([state.start, state.end]);
+      if (fit && !changed) fitTrip([state.start, state.end]);
     } catch (error) {
       failedSearchView(error);
     }
@@ -126,9 +140,12 @@ function startRun({ visual = false, changed = false, repair = false, animate = v
   } else state.raf = requestAnimationFrame(frame);
 }
 
-function failedRun(error) {
+function failedRun(error, run = state.run) {
   console.error('Route calculation failed', error);
-  cancelRun(); clearSearch(); lpaReset();
+  if (run?.key === 'lpa') {
+    lpaReset(); renderInitialLpa(); renderLpaPhase();
+  }
+  cancelRun(); clearSearch();
   setStatus('Route calculation failed');
   renderRoute(null, 'Try finding the route again.');
   renderImpact(null, state.original, getClosures(), 'failed');
@@ -156,11 +173,12 @@ function frame() {
     run.acc -= steps;
   }
   if (steps) advance(steps, !run.skip, performance.now() + 8);
-  if (state.run && !state.paused) state.raf = requestAnimationFrame(frame);
+  if (state.run === run && !state.paused) state.raf = requestAnimationFrame(frame);
 }
 
 function advance(limit, paint = true, deadline = Infinity) {
-  const run = state.run, render = run.visual && (paint || run.repair) && !run.viewFailed;
+  const run = state.run, current = run.closures === getClosures();
+  const render = current && run.visual && (paint || run.repair) && !run.viewFailed;
   const begin = performance.now(), events = [];
   let result, last, route;
   try {
@@ -176,11 +194,18 @@ function advance(limit, paint = true, deadline = Infinity) {
       }
     }
     run.ms += performance.now() - begin;
-    run.trace?.record(events);
-    if (run.repair) {
+    if (current) run.trace?.record(events);
+    if (current && run.repair) {
       for (const { u } of events) run.processed[u] = 1;
     }
-    if (result?.done) route = routeResult(run, result.value);
+    if (result?.done) {
+      if (!current) {
+        state.run = null;
+        startRun({ changed: true, fit: false });
+        return;
+      }
+      route = routeResult(run, result.value);
+    }
   } catch (error) {
     failedRun(error);
     return;
@@ -203,7 +228,7 @@ function advance(limit, paint = true, deadline = Infinity) {
       failedSearchView(error);
     }
   }
-  if (last && run.visual) setCounts(run.count, last.q, run.key === 'bidir' ? run.backward : undefined);
+  if (current && last && run.visual) setCounts(run.count, last.q, run.key === 'bidir' ? run.backward : undefined);
   if (route) finish(run, route);
 }
 
@@ -228,7 +253,10 @@ function finish(run, route) {
       trace, uniqueNodes: trace.uniqueNodes(), retained, previous: run.previousRepairRoute };
     renderRepair(detail);
     emit('repair:ready', detail);
-  } else if (trace) renderInitialLpa({ count: run.count, uniqueNodes: trace.uniqueNodes() });
+  } else if (trace) {
+    renderInitialLpa({ count: run.count, uniqueNodes: trace.uniqueNodes() });
+    renderLpaPhase('ready');
+  }
   displayRoute(route, run);
 }
 
@@ -262,7 +290,7 @@ function displayRoute(route, run, cancelled = false) {
     console.warn('Could not update the reference map overlays.', error);
   }
   if (!path) return;
-  if (run) {
+  if (run?.fit) {
     const endpoints = [state.start, state.end];
     try { fitTrip(previous ? [...previous, ...points, ...endpoints] : [...points, ...endpoints]); }
     catch (error) { console.warn('Could not fit the map to the route.', error); }
@@ -274,23 +302,37 @@ function displayRoute(route, run, cancelled = false) {
 export function initRunController() {
   exploreLayer.on('error', ({ error }) => failedSearchView(error));
   on('graph:ready', g => {
-    if (base && base !== g) invalidate();
+    const changed = base && base !== g;
     base = g; state.graphReady = true;
-    setStatus('Ready to route'); refreshControls();
+    if (changed) refreshRoute();
+    else setStatus('Ready to route');
+    refreshControls();
   });
-  async function requestedRun(visual) {
-    if (currentTripGraph()) { startRun({ visual }); return; }
-    const { graph, message, reason } = await prepareTripRegion();
-    if (graph) startRun({ visual });
-    else if (message) {
+  function requestedRun(visual, key = selectedAlgorithm(), fit = true) {
+    clearTimeout(routeTimer);
+    const graph = currentTripGraph();
+    if (graph) {
+      if (fit) routeAlgorithm = key;
+      startRun({ visual, key, fit });
+    }
+    else {
+      const { message, reason } = prepareTripRegion();
+      if (!message) return;
       invalidate(message);
       const heading = { disconnected: 'No route available', differentRegions: 'No route available', loadFailed: 'Road network unavailable' };
       setStatus(heading[reason] || 'Endpoint unavailable');
       setMessage(message);
     }
   }
+  function refreshRoute() {
+    invalidate(routeAlgorithm ? 'Updating route…' : undefined);
+    if (!routeAlgorithm || !base) return;
+    setStatus('Updating route…');
+    routeTimer = setTimeout(() => requestedRun(false, initializedLpa ? 'lpa' : routeAlgorithm, false), 40);
+  }
   $('go').onclick = () => requestedRun(false);
   $('visualize').onclick = () => requestedRun(true);
+  $('initLpa').onclick = () => requestedRun(false, 'lpa');
   $('pause').onclick = () => {
     if (!state.run) return;
     state.paused = !state.paused;
@@ -309,17 +351,21 @@ export function initRunController() {
     refreshControls();
     if (!state.run.preparing) state.raf = requestAnimationFrame(frame);
   };
-  $('reset').onclick = () => { cancelRegionLoad(); invalidate(); setStatus('Search reset'); };
+  $('reset').onclick = () => {
+    routeAlgorithm = initializedLpa = undefined;
+    cancelRegionLoad(); invalidate(); setStatus('Search reset');
+  };
 
-  on('route:changed', () => invalidate(state.route || state.run ? 'Endpoints changed. Find the route again.' : undefined));
+  on('route:changed', refreshRoute);
   on('settings:changed', setting => {
-    if (setting === 'cost') invalidate('Cost mode changed. Find the route again.');
+    if (setting === 'cost') refreshRoute();
     else {
+      if (state.run?.repair) return;
       if (state.run) {
         const { changed, prior } = state.run;
         cancelRun();
         if (changed) {
-          startRun({ changed: true });
+          startRun({ changed: true, fit: false });
           return;
         }
         if (prior) {
@@ -330,13 +376,19 @@ export function initRunController() {
           renderRoute(null, 'Search algorithm changed. Find the route again.');
         }
       }
-      lpaReset(); clearSearch(); renderInitialLpa(); renderRepair(null);
+      clearSearch();
     }
   });
   on('closures:changed', () => {
-    if (!state.route && !state.original && !state.run) return;
+    if (state.run?.repair) {
+      // Finish the retained queue without publishing an obsolete route, then repair to the latest snapshot.
+      clearSearch();
+      renderRepair(null, 'repairing');
+      if (state.paused) { state.paused = false; frame(); }
+      return;
+    }
+    if (!state.route && !state.original && !state.run) return; // A queued endpoint refresh will read the latest closures.
     state.original ??= state.route || state.run?.prior || null;
-    const repair = !state.run && selectedAlgorithm() === 'lpa' && lpaReady();
-    startRun({ changed: true, repair, visual: repair, animate: repair && !!searchView && !searchView.viewFailed });
+    startRun({ changed: true, fit: false, key: initializedLpa ? 'lpa' : routeAlgorithm });
   });
 }

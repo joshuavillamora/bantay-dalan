@@ -116,11 +116,14 @@ try {
     for (const point of points.slice(1)) await mouse('mouseMoved', point, 1);
     await mouse('mouseReleased', points.at(-1));
   };
+  const comparisonReady = () => waitFor(() => page(() => $('comparisonStatus').textContent.startsWith('Comparison completed.')
+    && !$('compareBtn').disabled && $('comparisonStatus').textContent), 'comparison');
+  const analysisReady = closures => waitFor(() => page(closures => !$('analysisMetrics').hidden &&
+    Number($('analysisClosures').textContent) === closures, closures), 'critical roads for current closures');
   const compare = async () => {
     const footer = await status();
     await click('compareBtn');
-    const summary = await waitFor(() => page(() => $('comparisonStatus').textContent.startsWith('Comparison completed.')
-      && !$('compareBtn').disabled && $('comparisonStatus').textContent), 'comparison');
+    const summary = await comparisonReady();
     assert.equal(await status(), footer);
     assert.equal(await page(() => $('res').querySelectorAll('tbody tr').length), 4);
     return summary;
@@ -528,6 +531,12 @@ try {
   await waitFor(() => page(() => Number($('compareTimeline').value) > 3), 'recorded event playback');
   await click('comparePlay');
   assert.equal(await page(() => $('comparePlay').textContent), 'Play');
+  const replayPosition = await page(() => $('compareTimeline').value);
+  await page(() => openWorkspace('route'));
+  assert.equal(await page(() => $('comparisonPlayback').hidden), true);
+  await page(() => openWorkspace('compare'));
+  assert.deepEqual(await page(() => [$('comparisonPlayback').hidden, $('compareTimeline').value, $('compareFocus').value,
+    $('map').querySelector('canvas[data-search-track="lpa"]') !== null]), [false, replayPosition, 'lpa', true]);
   await click('compareExit');
   assert.equal(await page(() => $('comparisonPlayback').hidden && $('comparisonMaps').children.length === 0), true);
   console.log('Comparative replay passed: synchronized split zoom, equal-event step, normalized scrub, overlay visibility, opacity, routes, focus, and teardown', { overlayPaintMs });
@@ -562,16 +571,57 @@ try {
   await verifyRoute();
   await cdp('Emulation.setEmulatedMedia', { features: [] });
   const demoStarted = performance.now();
-  for (const algorithm of ['bidir', 'lpa']) {
-    await selectAlgorithm(algorithm);
-    await page(() => { $('spd').value = 100; $('visualize').click(); });
-    await result();
-    await verifyRoute();
-  }
+  await selectAlgorithm('bidir');
+  await page(() => { $('spd').value = 100; $('visualize').click(); });
+  await result();
+  await verifyRoute();
+  const repairDemoStarted = performance.now();
+  assert.match(await page(() => $('repairResult').textContent), /No compatible previous search state/);
+  await click('initLpa');
+  await result();
+  await verifyRoute();
   assert.deepEqual(await page(() => [state.names.s, state.names.e, state.mode]), [demo.start, demo.end, demo.mode]);
-  assert.equal(await page(() => $('sN').textContent), '5,548');
   const initialLpa = 'LPA* initial search · 5,548 search events · 5,548 unique nodes explored';
   assert.equal(await page(() => $('initialLpaResult').textContent), initialLpa);
+  await selectAlgorithm('astar');
+  assert.match(await page(() => $('repairResult').textContent), /LPA\* is ready/);
+  await page(() => openWorkspace('analyze'));
+  await click('chokeBtn');
+  await analysisReady(0);
+  await page(() => {
+    const selected = $('chokeList').querySelector('[data-preview]');
+    selected.click();
+    window.completedWorkspaceResults = {
+      run: state.runId, route: state.route, comparison: $('res').querySelector('tbody'), analysis: selected,
+      zoom: map.getZoom(), center: map.getCenter()
+    };
+    for (let i = 0; i < 2; i++) {
+      for (const mode of ['route', 'disrupt', 'compare', 'analyze']) openWorkspace(mode);
+      document.querySelector('[data-mode="analyze"]').click();
+      document.querySelector('[data-mode="analyze"]').click();
+    }
+  });
+  assert.equal(await page(() => {
+    const saved = completedWorkspaceResults;
+    return state.runId === saved.run && state.route === saved.route && $('res').querySelector('tbody') === saved.comparison &&
+      $('chokeList').querySelector('[aria-pressed="true"]') === saved.analysis && map.getZoom() === saved.zoom &&
+      map.getCenter().distanceTo(saved.center) < 2 && !!map.getPane('criticalRoads').querySelector('.choke-pin');
+  }), true, 'completed workspaces and their overlays survive navigation and collapse');
+  await click('chokeClear');
+  await page(() => {
+    openWorkspace('route');
+    map.panBy([60, 30], { animate: false });
+    map.setZoom(15, { animate: false });
+    openWorkspace('analyze');
+  });
+  await mapStyle('network');
+  assert.equal(await page(() => {
+    const saved = completedWorkspaceResults;
+    return state.runId === saved.run && state.route === saved.route && $('res').querySelector('tbody') === saved.comparison &&
+      $('chokeList').querySelector('[aria-pressed="true"]') === saved.analysis && !$('map').querySelector('.choke-pin');
+  }), true, 'pan, zoom and basemap changes preserve results and the hidden-highlight setting');
+  await click('chokeClear');
+  await mapStyle(offline ? 'offline' : 'streets');
   await page(({ center, zoom }) => {
     openWorkspace('disrupt');
     map.setView(center, zoom, { animate: false });
@@ -594,6 +644,8 @@ try {
   }
   await stroke(await page(line => closurePixels(line), demo.line));
   assert.equal(await reviewClosure(), 'Close 1 road segment?');
+  await page(() => { openWorkspace('route'); openWorkspace('disrupt'); });
+  assert.equal(await reviewClosure(), 'Close 1 road segment?');
   await captureView('closure-preview');
   const appliedAt = performance.now();
   await click('closeApply');
@@ -605,8 +657,11 @@ try {
     return [...new Set(path.slice(1).map((v, i) => graph.ways[graph.adj[path[i]].find(edge => edge[0] === v)[3]]))];
   });
   assert.ok(detourRoads.includes('Donato Pison Avenue') && detourRoads.includes('Pison Avenue'));
-  const repair = await page(() => $('repairResult').textContent);
-  assert.match(repair, /^6,180 search events · 6,108 unique nodes explored .*Reused search state/);
+  assert.equal(detour.name, 'LPA*');
+  const repairTable = () => page(() => [...$('repairMetrics').querySelectorAll('tbody tr')]
+    .map(row => [...row.cells].map(cell => cell.textContent.trim())));
+  const repairReady = () => waitFor(() => page(() => !$('repairMetrics').hidden), 'automatic fresh repair reference');
+  assert.match(await page(() => $('repairResult').textContent), /Reused search state/);
   assert.ok(await page(() => exploreLayer.retained.vertices.length > 0 &&
     exploreLayer.entries.some(([kind]) => kind === 'repair') &&
     !!map.getPane('previousRoute').querySelector('path[stroke-dasharray]')));
@@ -625,12 +680,23 @@ try {
   await mapStyle(offline ? 'offline' : 'streets');
   if (offline) await offlineMapReady();
   await page(() => openWorkspace('compare'));
-  assert.match(await compare(), /All optimized costs agree/);
+  await repairReady();
+  const repairDemoMs = Math.round(performance.now() - repairDemoStarted);
+  const repair = await repairTable();
+  assert.deepEqual(repair.filter(([metric]) => metric !== 'Compute time'), [
+    ['Search events', '11,524', '6,180'], ['Unique nodes explored', '11,524', '6,108'],
+    ['Optimized route cost', '571.840 s', '571.840 s']
+  ]);
+  assert.ok(repair[2].slice(1).every(value => /^(?:<)?\d+\.\d{2} ms$/.test(value)));
+  const repairVerdict = await page(() => $('repairComparison').textContent);
+  assert.match(repairVerdict, /46\.4% fewer search events.*compute time.*Both optimal costs match Dijkstra/);
+  assert.match(await comparisonReady(), /All optimized costs agree/);
   assert.equal(await page(() => $('comparisonContext').textContent), 'Estimated fastest · 1 closure');
+  await analysisReady(1);
   const freshLpa = await page(() => [...document.querySelectorAll('#res tbody tr')]
     .find(row => row.firstElementChild.textContent.includes('LPA*')).children[1].textContent);
   assert.equal(freshLpa, '11,524');
-  assert.match(await page(() => $('repairComparison').textContent), /11,524 search events · 11,524 unique nodes explored.*46.4% fewer events.*Both costs match Dijkstra/);
+  assert.deepEqual(await repairTable(), repair);
   assert.equal(await page(() => $('initialLpaResult').textContent), initialLpa);
   await click('compareReplay');
   await replayControl('compareLayout', 'overlay');
@@ -658,7 +724,10 @@ try {
   await page(() => openWorkspace('disrupt'));
   await click('closeUndo');
   await result('Route updated');
-  assert.equal(await page(() => $('compareReplay').hidden), true);
+  await repairReady();
+  assert.deepEqual((await repairTable()).at(-1), ['Optimized route cost', '396.833 s', '396.833 s']);
+  await comparisonReady();
+  await analysisReady(0);
   assert.ok(Math.abs((await verifyRoute()).time - original.time) < 1e-6);
   await page(() => openWorkspace('analyze'));
   const analyzeStarted = performance.now();
@@ -675,18 +744,44 @@ try {
   assert.equal(await page(() => getComputedStyle(map.getPane('criticalRoads')).visibility), 'visible');
   await mapStyle(offline ? 'offline' : 'streets');
   if (offline) await offlineMapReady();
-  console.log('Presentation rehearsal', { wallMs: Math.round(performance.now() - demoStarted), repairWallMs, analysisWallMs, freshLpa, repair, detour });
+  console.log('Presentation rehearsal', { wallMs: Math.round(performance.now() - demoStarted), repairDemoMs, repairWallMs,
+    analysisWallMs, freshLpa, repair, repairVerdict, detour });
 
+  await page(([u, v]) => {
+    const graph = getRoutingGraph();
+    addLinkClosure(new Set([u * graph.lat.length + v]), 'rapid closure');
+    $('closeUndo').click();
+    addLinkClosure(new Set([u * graph.lat.length + v]), 'latest rapid closure');
+    for (const mode of ['compare', 'route', 'analyze', 'disrupt']) openWorkspace(mode);
+  }, demo.edge);
+  await result('Route updated');
+  await comparisonReady();
+  await analysisReady(1);
+  await repairReady();
+  assert.deepEqual((await repairTable()).at(-1), ['Optimized route cost', '571.840 s', '571.840 s']);
+  assert.equal(await page(() => getClosures()[0].name), 'latest rapid closure');
+  await click('closeUndo');
+  await result('Route updated');
+  await analysisReady(0);
+
+  await page(() => { window.independentRanking = $('chokeList').firstElementChild; });
+  await page(() => $('mShort').click());
+  assert.equal(await page(() => $('repairMetrics').hidden && !$('initLpa').hidden), true);
+  await page(() => openWorkspace('compare'));
+  await result();
+  await comparisonReady();
+  assert.equal(await page(() => $('comparisonContext').textContent), 'Shortest distance · 0 closures');
+  assert.match(await page(() => $('repairResult').textContent), /LPA\* is ready/);
   await page(() => {
-    $('mShort').click();
     setPoint('e', [11.708529, 122.366856], 'Kalibo Municipal Hall');
   });
+  assert.equal(await page(() => $('repairMetrics').hidden && !$('initLpa').hidden && $('initialLpaResult').hidden), true);
   await selectAlgorithm('astar');
-  await click('go');
   await result();
   console.log('Long shortest route', await verifyRoute());
-  assert.match(await compare(), /All optimized costs agree/);
+  assert.match(await comparisonReady(), /All optimized costs agree/);
   assert.equal(await page(() => $('comparisonContext').textContent), 'Shortest distance · 0 closures');
+  assert.equal(await page(() => independentRanking === $('chokeList').firstElementChild), true);
   const backgrounds = [];
   for (const style of offline ? ['streets', 'offline'] : ['satellite', 'hybrid', 'streets', 'offline', 'streets']) {
     await page(style => {
@@ -813,6 +908,9 @@ try {
   }), true);
   assert.equal(await page(() => state.route.path), null);
   assert.equal(await page(() => $('msg').textContent), 'No route is available under the current road closures.');
+  await repairReady();
+  assert.deepEqual((await repairTable()).at(-1), ['Optimized route cost', 'Unreachable', 'Unreachable']);
+  assert.match(await page(() => $('repairComparison').textContent), /Both agree with Dijkstra that the trip is unreachable/);
   await captureView('unreachable');
   assert.match(await compare(), /No route is available under the current road closures/);
   assert.equal(await page(() => $('comparisonContext').textContent), 'Estimated fastest · 2 closures');
@@ -909,10 +1007,10 @@ try {
     $('compareBtn').click();
     $('mShort').click();
   });
-  assert.equal(await status(), 'Outdated route calculation discarded');
-  await sleep(150);
-  assert.equal(await page(() => !state.run && !state.route && !routeLayer() && $('resBox').hidden), true);
-  assert.match(await page(() => $('comparisonStatus').textContent), /Outdated comparison discarded/);
+  assert.equal(await page(() => !state.route && $('resBox').hidden), true);
+  await result();
+  await comparisonReady();
+  assert.equal(await page(() => state.route.mode === 'short' && $('comparisonContext').textContent === 'Shortest distance · 0 closures'), true);
   await page(() => { $('mFast').click(); $('visualize').click(); });
   await selectAlgorithm('bidir');
   assert.equal(await status(), 'Search cancelled');
@@ -1241,10 +1339,11 @@ try {
   assert.deepEqual(await page(() => regionRequests), []);
   await chooseRegion('bohol-siquijor');
   await regionReady('bohol-siquijor');
+  assert.equal(await page(() => $('repairMetrics').hidden && !$('initLpa').hidden && $('initialLpaResult').hidden), true);
   await click('go');
   await result();
   const boholRoute = await verifyRoute();
-  assert.equal(await page(() => getClosures().length === 0 && closureLayers().length === 0 && $('repairBox').hidden), true);
+  assert.equal(await page(() => getClosures().length === 0 && closureLayers().length === 0 && $('repairMetrics').hidden), true);
   await workspace('compare');
   await compare();
   assert.ok(await allCostsAgree());
@@ -1259,7 +1358,7 @@ try {
     const u = path[i - 1], v = path[i], n = g.lat.length;
     addLinkClosure(new Set([u * n + v, v * n + u]), 'Bohol repair probe');
   });
-  await waitFor(() => page(() => !state.run && !$('repairBox').hidden), 'Bohol incremental closure repair');
+  await waitFor(() => page(() => !state.run && $('repairResult').textContent.includes('Reused search state')), 'Bohol incremental closure repair');
   const boholRepairMs = Math.round(performance.now() - repairStarted);
   assert.match(await page(() => $('repairResult').textContent), /Reused search state/);
   if (await page(() => !!state.route.path)) await verifyRoute();
@@ -1287,6 +1386,9 @@ try {
   await page(() => { window.delayRegion = '/data/regions/leyte-samar.json.gz'; });
   await chooseRegion('leyte-samar');
   await waitFor(() => page(() => !$('regionCancel').hidden), 'cancelable region loading');
+  await page(() => openWorkspace('compare'));
+  await sleep(120);
+  assert.equal(await page(() => $('regionCancel').hidden), false, 'navigation leaves the network load running');
   await click('regionCancel');
   await regionReady('bohol-siquijor');
   await page(() => { window.delayRegion = undefined; window.failRegion = '/data/regions/leyte-samar.json.gz'; });
@@ -1306,10 +1408,12 @@ try {
   await selectAlgorithm('astar');
   await chooseRegion('leyte-samar');
   await regionReady('leyte-samar');
-  await click('go');
   await result();
   const leyteRoute = await verifyRoute();
-  assert.equal(await page(() => !$('res').querySelector('tbody') && $('chokeList').children.length === 0), true);
+  await comparisonReady();
+  await analysisReady(0);
+  assert.match(await page(() => $('analysisScope').textContent), /Leyte/);
+  console.log('Workspace persistence and automatic updates passed for route, critical roads, benchmarks, replay, and LPA* repair');
   await chooseRegion('panay-guimaras');
   await regionReady('panay-guimaras');
   assert.equal(await page(() => !getClosures().length && !state.route && !$('regionProgress').textContent), true);

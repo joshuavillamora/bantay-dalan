@@ -8,9 +8,9 @@ import { runInSlices } from '../utils/work-slices.js';
 
 const container = map.getContainer(), logo = $('closureLogo');
 let graph, phase, area = false, pointer, draft, highlight, first, review, locks;
-let cursor, draftFrame, revision = 0, draggedLogo = false;
+let cursor, draftFrame, revision = 0, draggedLogo = false, active = false;
 
-export const isDrawing = () => !!phase;
+export const isDrawing = () => active && !!phase;
 const focus = id => $(id).focus();
 const label = () => area ? 'Area' : 'Line';
 const coordinates = ({ lat, lng }) => [lat, lng];
@@ -166,7 +166,19 @@ export function initClosureTool({ apply, notice }) {
   document.body.append(cursor);
 
   on('graph:ready', g => { graph = g; $('closeDraw').disabled = false; });
-  on('workspace:changed', mode => { if (mode !== 'disrupt') cancelClosureTool(); });
+  on('workspace:changed', mode => {
+    active = mode === 'disrupt';
+    if (phase === 'review') {
+      if (active) {
+        draft?.addTo(map); highlight?.addTo(map);
+        setPhase('review', 'Review the highlighted roads, then apply or cancel.');
+      } else {
+        draft?.remove(); highlight?.remove();
+        setClosedRoadInteraction(true);
+        setMapHint();
+      }
+    } else if (!active) cancelClosureTool();
+  });
   $('closeDraw').onclick = () => {
     if (phase) return cancelClosureTool(true);
     notice('');
@@ -261,7 +273,7 @@ export function initClosureTool({ apply, notice }) {
     }
   });
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && phase) {
+    if (event.key === 'Escape' && isDrawing()) {
       event.preventDefault();
       cancelClosureTool(true);
     }
